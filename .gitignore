@@ -1,0 +1,7 @@
+cat << 'EOF' > .gitignore
+__pycache__/
+data/
+maia3/
+*.pt
+state.json
+EOF
