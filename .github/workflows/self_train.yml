@@ -1,0 +1,30 @@
+mkdir -p .github/workflows
+cat << 'EOF' > .github/workflows/self_train.yml
+name: Weekly Continual Self-Training
+
+on:
+  schedule:
+    - cron: "0 2 * * 0"  # Every Sunday at 02:00 UTC
+  workflow_dispatch:     # Lets you trigger a run manually anytime
+
+jobs:
+  train-on-kaggle-gpu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Run Continual Training on Kaggle GPU
+        uses: KevKibe/kaggle-script-action@v1.0.5
+        with:
+          username: ${{ secrets.KAGGLE_USERNAME }}
+          key: ${{ secrets.KAGGLE_KEY }}
+          title: "chess-human-predictor-continual"
+          enable_gpu: true
+          enable_internet: true
+          custom_script: |
+            export HF_REPO_ID="${{ secrets.HF_REPO_ID }}"
+            export HF_TOKEN="${{ secrets.HF_TOKEN }}"
+            pip install -q datasets huggingface_hub python-chess git+https://github.com/CSSLab/maia3.git
+            python continual_train.py --games 200
+EOF
