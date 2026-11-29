@@ -1,0 +1,9 @@
+cat << 'EOF' > requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+streamlit
+python-chess
+requests
+huggingface_hub
+git+https://github.com/CSSLab/maia3.git
+EOF
