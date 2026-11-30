@@ -625,4 +625,4 @@ else:
                     st.session_state.analysis_moves = []
                     st.rerun()
                 except ValueError:
-                    st.error("Invalid FEN string.")s
+                    st.error("Invalid FEN string.")
