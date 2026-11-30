@@ -6,6 +6,7 @@ import shutil
 import sys
 import threading
 from datetime import datetime
+from urllib.parse import quote
 
 import chess
 import chess.engine
@@ -140,7 +141,6 @@ def load_models():
     maia_engine = chess.engine.SimpleEngine.popen_uci(maia_cmd)
     lock = threading.Lock()
 
-    # Load Stockfish if available (installed via packages.txt on Streamlit Cloud)
     sf_engine = None
     sf_path = shutil.which("stockfish") or ("/usr/games/stockfish" if os.path.exists("/usr/games/stockfish") else None)
     if sf_path:
@@ -173,19 +173,52 @@ def load_models():
 def fetch_pgn(input_text: str) -> str:
     text = input_text.strip()
     if text.startswith("http://") or text.startswith("https://"):
-        m = re.match(r"https?://lichess\.org/([a-zA-Z0-9]{8})", text)
-        if m and "/broadcast/" not in text and "/study/" not in text:
-            url = f"https://lichess.org/game/export/{m.group(1)}?evals=0&clocks=1"
+        headers = {
+            "Accept": "application/x-chess-pgn",
+            "Cache-Control": "no-cache",
+            "User-Agent": "HumanChessPredictor/1.0 (Streamlit)",
+        }
+
+        user_match = re.match(r"https?://(?:www\.)?lichess\.org/@/([a-zA-Z0-9_-]+)(?:/tv)?/?", text)
+        game_match = re.match(r"https?://(?:www\.)?lichess\.org/(?:game/)?([a-zA-Z0-9]{8})[a-zA-Z0-9]*", text)
+
+        if user_match:
+            username = user_match.group(1)
+            url = f"https://lichess.org/api/user/{username}/current-game?evals=0&clocks=1"
+        elif game_match and "/broadcast/" not in text and "/study/" not in text and "/api/" not in text:
+            game_id = game_match.group(1)
+            url = f"https://lichess.org/game/export/{game_id}?evals=0&clocks=1"
         else:
             url = text
-        resp = requests.get(
-            url,
-            headers={"Accept": "application/x-chess-pgn", "Cache-Control": "no-cache"},
-            timeout=15,
-        )
+
+        resp = requests.get(url, headers=headers, timeout=15)
         resp.raise_for_status()
         return resp.text
     return text
+
+
+def fetch_lichess_cloud_eval(fen: str, multi_pv: int = 3):
+    """Fetches deep pre-computed Stockfish analysis (often 50M+ nodes) from Lichess."""
+    try:
+        url = f"https://lichess.org/api/cloud-eval?fen={quote(fen)}&multiPv={multi_pv}"
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "HumanChessPredictor/1.0 (Streamlit)"},
+            timeout=3,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return None
+
+
+def make_pov_score_from_white(cp, mate, turn):
+    """Converts a White-perspective cloud score into a PovScore relative to `turn`."""
+    w_score = chess.engine.Mate(mate) if mate is not None else chess.engine.Cp(cp or 0)
+    if turn == chess.WHITE:
+        return chess.engine.PovScore(w_score, chess.WHITE)
+    return chess.engine.PovScore(-w_score, chess.BLACK)
 
 
 def format_pov_score(pov_score) -> str:
@@ -270,14 +303,17 @@ def render_eval_bar_html(white_pct: float, label: str, flipped: bool = False) ->
     """
 
 
-def analyze_position(maia_engine, sf_engine, lock, reranker, board, self_elo, oppo_elo, clock_sec):
-    """
-    Returns:
-      preds: list of (move, human_prob)
-      eval_data: (white_pct, eval_label)
-      best_engine: dict | None  -> {move, eval_str}
-      best_practical_human: dict | None -> {move, prob, eval_str, cp_loss}
-    """
+def analyze_position(
+    maia_engine,
+    sf_engine,
+    lock,
+    reranker,
+    board,
+    self_elo,
+    oppo_elo,
+    clock_sec,
+    node_budget=1_000_000,
+):
     if board.is_game_over():
         res = board.result()
         if res == "1-0":
@@ -286,15 +322,16 @@ def analyze_position(maia_engine, sf_engine, lock, reranker, board, self_elo, op
             return [], (0.0, "0-1"), None, None
         return [], (50.0, "½"), None, None
 
+    # 1. Try Lichess Cloud Eval first (millions/billions of nodes instantly)
+    cloud = fetch_lichess_cloud_eval(board.fen(), multi_pv=3)
+
     with lock:
-        # 1. Maia-3 human candidate moves
         maia_engine.configure({"SelfElo": self_elo, "OppoElo": oppo_elo})
         maia_info = maia_engine.analyse(board, chess.engine.Limit(nodes=1), multipv=10)
 
-        # 2. Stockfish best engine move & evaluation
         sf_info = None
-        if sf_engine is not None:
-            sf_info = sf_engine.analyse(board, chess.engine.Limit(depth=12), multipv=5)
+        if cloud is None and sf_engine is not None:
+            sf_info = sf_engine.analyse(board, chess.engine.Limit(nodes=node_budget), multipv=3)
 
     # Build Maia + Reranker probabilities
     cands = []
@@ -318,36 +355,62 @@ def analyze_position(maia_engine, sf_engine, lock, reranker, board, self_elo, op
             probs = F.softmax(reranker(logits, feats), dim=-1)[0].tolist()
         preds = sorted(zip([c[0] for c in cands], probs), key=lambda x: x[1], reverse=True)[:5]
 
-    # Use Stockfish score for eval bar when available, else Maia-3
-    primary_score = sf_info[0].get("score") if sf_info else (maia_info[0].get("score") if maia_info else None)
-    eval_data = score_to_eval_bar(primary_score)
-
     best_engine = None
     best_practical_human = None
+    sf_best_rel_cp = None
+    sf_move_scores = {}
 
-    if sf_info and "pv" in sf_info[0] and sf_info[0]["pv"]:
-        sf_best_move = sf_info[0]["pv"][0]
-        sf_best_score = sf_info[0]["score"]
-        sf_best_rel_cp = sf_best_score.relative.score(mate_score=10000)
+    # Parse Lichess Cloud Eval if available
+    if cloud and cloud.get("pvs"):
+        top_pv = cloud["pvs"][0]
+        pv_moves = [chess.Move.from_uci(u) for u in top_pv["moves"].split()[:8]]
+        score = make_pov_score_from_white(top_pv.get("cp"), top_pv.get("mate"), board.turn)
+        eval_data = score_to_eval_bar(score)
+        sf_best_rel_cp = score.relative.score(mate_score=10000)
 
         best_engine = {
-            "move": sf_best_move,
-            "eval_str": format_pov_score(sf_best_score),
+            "move": pv_moves[0],
+            "eval_str": format_pov_score(score),
+            "depth": cloud.get("depth", 0),
+            "nodes": cloud.get("knodes", 0) * 1000,
+            "source": "Lichess Cloud",
+            "pv_san": board.variation_san(pv_moves),
         }
+        for pv_entry in cloud["pvs"]:
+            m_first = chess.Move.from_uci(pv_entry["moves"].split()[0])
+            sc = make_pov_score_from_white(pv_entry.get("cp"), pv_entry.get("mate"), board.turn)
+            sf_move_scores[m_first] = sc
 
-        # Map Stockfish's multipv moves to their scores
-        sf_move_scores = {}
+    # Otherwise parse Local Stockfish
+    elif sf_info and "pv" in sf_info[0] and sf_info[0]["pv"]:
+        sf_best_score = sf_info[0]["score"]
+        eval_data = score_to_eval_bar(sf_best_score)
+        sf_best_rel_cp = sf_best_score.relative.score(mate_score=10000)
+        pv_moves = sf_info[0]["pv"][:8]
+
+        best_engine = {
+            "move": pv_moves[0],
+            "eval_str": format_pov_score(sf_best_score),
+            "depth": sf_info[0].get("depth", 0),
+            "nodes": sf_info[0].get("nodes", 0),
+            "source": "Local Stockfish",
+            "pv_san": board.variation_san(pv_moves),
+        }
         for entry in sf_info:
             if "pv" in entry and entry["pv"] and "score" in entry:
                 sf_move_scores[entry["pv"][0]] = entry["score"]
+    else:
+        primary_score = maia_info[0].get("score") if maia_info else None
+        eval_data = score_to_eval_bar(primary_score)
 
-        # Evaluate each top human candidate to find the best practical move
+    # Evaluate top human moves against Stockfish to find Best Practical Human Move
+    if sf_best_rel_cp is not None and preds:
         evaluated_humans = []
         for m, prob in preds:
             sc = sf_move_scores.get(m)
             if sc is None and sf_engine is not None:
                 with lock:
-                    res = sf_engine.analyse(board, chess.engine.Limit(depth=8), root_moves=[m])
+                    res = sf_engine.analyse(board, chess.engine.Limit(nodes=100_000), root_moves=[m])
                     sc = res.get("score")
             if sc is not None:
                 rel_cp = sc.relative.score(mate_score=10000)
@@ -360,15 +423,13 @@ def analyze_position(maia_engine, sf_engine, lock, reranker, board, self_elo, op
                 })
 
         if evaluated_humans:
-            # Prefer the most natural human move that stays within 35 cp of Stockfish
             solid_moves = [h for h in evaluated_humans if h["cp_loss"] <= 35]
-            if solid_moves:
-                best_practical_human = max(solid_moves, key=lambda h: h["prob"])
-            else:
-                # Sharp position: pick the human candidate with the smallest eval drop
-                best_practical_human = min(evaluated_humans, key=lambda h: h["cp_loss"])
+            best_practical_human = (
+                max(solid_moves, key=lambda h: h["prob"])
+                if solid_moves
+                else min(evaluated_humans, key=lambda h: h["cp_loss"])
+            )
     elif preds:
-        # Fallback if Stockfish isn't installed
         best_practical_human = {
             "move": preds[0][0],
             "prob": preds[0][1],
@@ -421,6 +482,13 @@ def render_recommendation_cards(board, best_engine, best_practical_human):
                 delta_color="off",
             )
 
+    if best_engine:
+        nodes_m = best_engine["nodes"] / 1_000_000
+        st.caption(
+            f"**{best_engine['source']}** • Depth `{best_engine['depth']}` • `{nodes_m:.2f}M` nodes  \n"
+            f"**Best Line:** `{best_engine['pv_san']}`"
+        )
+
 
 # --- Sidebar Controls ---
 st.sidebar.title("♟️ Predictor Settings")
@@ -433,6 +501,16 @@ st.sidebar.divider()
 self_elo = st.sidebar.number_input("Player to Move Elo", min_value=100, max_value=3500, value=1600, step=50)
 oppo_elo = st.sidebar.number_input("Opponent Elo", min_value=100, max_value=3500, value=1600, step=50)
 clock_sec = st.sidebar.slider("Remaining Clock (seconds)", 5, 600, 180, 5)
+
+node_options = {
+    "Fast (250K nodes)": 250_000,
+    "Deep (1M nodes)": 1_000_000,
+    "Ultra (3M nodes)": 3_000_000,
+    "Extreme (5M nodes)": 5_000_000,
+}
+search_label = st.sidebar.selectbox("Engine Search Depth", list(node_options.keys()), index=1)
+node_budget = node_options[search_label]
+
 flipped = st.sidebar.checkbox("Flip Board (Black at bottom)", value=False)
 
 maia_engine, sf_engine, lock, reranker = load_models()
@@ -445,8 +523,8 @@ if mode == "📡 Live Game & PGN Tracker":
     st.title("📡 Live Game & PGN Tracker")
 
     pgn_input = st.text_area(
-        "Paste a live Lichess game URL, a Broadcast .pgn link, or raw PGN text:",
-        placeholder="https://lichess.org/Qa7FJNk2  OR  https://lichess.org/api/broadcast/round/xxxx.pgn",
+        "Paste a live Lichess game URL, user TV link, Broadcast .pgn link, or raw PGN text:",
+        placeholder="https://lichess.org/@/username/tv  OR  https://lichess.org/game/srNcPWhtsWap",
         height=85,
     )
 
@@ -460,7 +538,7 @@ if mode == "📡 Live Game & PGN Tracker":
     @st.fragment(run_every=run_every)
     def live_tracker_fragment():
         if not pgn_input.strip():
-            st.info("Paste a Lichess game URL, Broadcast PGN link, or raw PGN above to start.")
+            st.info("Paste a Lichess game URL, user TV link, Broadcast PGN link, or raw PGN above to start.")
             return
 
         try:
@@ -486,7 +564,7 @@ if mode == "📡 Live Game & PGN Tracker":
                 board.push(m)
 
             preds, (white_pct, eval_label), best_engine, best_practical = analyze_position(
-                maia_engine, sf_engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec)
+                maia_engine, sf_engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec), node_budget
             )
             last_move = moves[ply - 1] if ply > 0 else None
 
@@ -568,7 +646,7 @@ else:
         st.rerun()
 
     preds, (white_pct, eval_label), best_engine, best_practical = analyze_position(
-        maia_engine, sf_engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec)
+        maia_engine, sf_engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec), node_budget
     )
     last_move = chess.Move.from_uci(st.session_state.analysis_moves[-1]) if st.session_state.analysis_moves else None
     svg_board = render_board_svg(board, preds, last_move, flipped)
