@@ -2,6 +2,7 @@ import io
 import math
 import os
 import re
+import shutil
 import sys
 import threading
 from datetime import datetime
@@ -129,15 +130,25 @@ clickable_board = st.components.v2.component(
 
 @st.cache_resource
 def load_models():
-    cmd = [
+    maia_cmd = [
         sys.executable, "-m", "maia3.uci",
         "--model", "maia3-5m",
         "--use-uci-history",
         "--device", "cpu",
         "--no-use-amp",
     ]
-    engine = chess.engine.SimpleEngine.popen_uci(cmd)
+    maia_engine = chess.engine.SimpleEngine.popen_uci(maia_cmd)
     lock = threading.Lock()
+
+    # Load Stockfish if available (installed via packages.txt on Streamlit Cloud)
+    sf_engine = None
+    sf_path = shutil.which("stockfish") or ("/usr/games/stockfish" if os.path.exists("/usr/games/stockfish") else None)
+    if sf_path:
+        try:
+            sf_engine = chess.engine.SimpleEngine.popen_uci(sf_path)
+            sf_engine.configure({"Threads": 2, "Hash": 64})
+        except Exception:
+            sf_engine = None
 
     reranker = HumanMoveReranker()
     weights_path = "reranker_latest.pt"
@@ -156,7 +167,7 @@ def load_models():
     if weights_path and os.path.exists(weights_path):
         reranker.load_state_dict(torch.load(weights_path, map_location="cpu"))
     reranker.eval()
-    return engine, lock, reranker
+    return maia_engine, sf_engine, lock, reranker
 
 
 def fetch_pgn(input_text: str) -> str:
@@ -177,6 +188,20 @@ def fetch_pgn(input_text: str) -> str:
     return text
 
 
+def format_pov_score(pov_score) -> str:
+    if pov_score is None:
+        return "0.0"
+    w = pov_score.white()
+    if w.is_mate():
+        m = w.mate()
+        return f"M{m}" if m > 0 else f"-M{abs(m)}"
+    cp = w.score()
+    if cp is None:
+        return "0.0"
+    pawns = cp / 100.0
+    return f"+{pawns:.1f}" if pawns > 0 else f"{pawns:.1f}"
+
+
 def score_to_eval_bar(pov_score):
     """Returns (white_fill_pct, label_str) from White's perspective."""
     if pov_score is None:
@@ -193,19 +218,15 @@ def score_to_eval_bar(pov_score):
     if cp is None:
         return 50.0, "0.0"
 
-    # Lichess winning-chances sigmoid for smooth eval bar scaling
     clamped_cp = max(-1500, min(1500, cp))
     white_pct = 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped_cp)) - 1.0)
-    pawns = cp / 100.0
-    label = f"+{pawns:.1f}" if pawns > 0 else f"{pawns:.1f}"
-    return white_pct, label
+    return white_pct, format_pov_score(pov_score)
 
 
 def render_eval_bar_html(white_pct: float, label: str, flipped: bool = False) -> str:
     white_pct = max(2.0, min(98.0, white_pct))
     black_pct = 100.0 - white_pct
 
-    # Standard: Black on top, White on bottom. Flipped: White on top, Black on bottom.
     top_color = "#f0f0f0" if flipped else "#2b2b2b"
     bot_color = "#2b2b2b" if flipped else "#f0f0f0"
     top_h = white_pct if flipped else black_pct
@@ -213,8 +234,6 @@ def render_eval_bar_html(white_pct: float, label: str, flipped: bool = False) ->
 
     white_ahead = white_pct >= 50.0
     label_on_top = (white_ahead and flipped) or (not white_ahead and not flipped)
-    label_color = "#111111" if (white_ahead == label_on_top if flipped else not label_on_top) else "#f5f5f5"
-    # Simpler readable contrast based on which half holds the label
     if label_on_top:
         label_color = "#111111" if flipped else "#f5f5f5"
     else:
@@ -251,45 +270,113 @@ def render_eval_bar_html(white_pct: float, label: str, flipped: bool = False) ->
     """
 
 
-def predict_human_moves(engine, lock, reranker, board, self_elo, oppo_elo, clock_sec):
+def analyze_position(maia_engine, sf_engine, lock, reranker, board, self_elo, oppo_elo, clock_sec):
+    """
+    Returns:
+      preds: list of (move, human_prob)
+      eval_data: (white_pct, eval_label)
+      best_engine: dict | None  -> {move, eval_str}
+      best_practical_human: dict | None -> {move, prob, eval_str, cp_loss}
+    """
     if board.is_game_over():
         res = board.result()
         if res == "1-0":
-            return [], (100.0, "1-0")
+            return [], (100.0, "1-0"), None, None
         elif res == "0-1":
-            return [], (0.0, "0-1")
-        return [], (50.0, "½")
+            return [], (0.0, "0-1"), None, None
+        return [], (50.0, "½"), None, None
 
     with lock:
-        engine.configure({"SelfElo": self_elo, "OppoElo": oppo_elo})
-        info = engine.analyse(board, chess.engine.Limit(nodes=1), multipv=10)
+        # 1. Maia-3 human candidate moves
+        maia_engine.configure({"SelfElo": self_elo, "OppoElo": oppo_elo})
+        maia_info = maia_engine.analyse(board, chess.engine.Limit(nodes=1), multipv=10)
 
-    eval_data = score_to_eval_bar(info[0].get("score") if info else None)
+        # 2. Stockfish best engine move & evaluation
+        sf_info = None
+        if sf_engine is not None:
+            sf_info = sf_engine.analyse(board, chess.engine.Limit(depth=12), multipv=5)
 
+    # Build Maia + Reranker probabilities
     cands = []
-    for rank, entry in enumerate(info):
+    for rank, entry in enumerate(maia_info):
         if "pv" in entry and entry["pv"]:
             p = 1.0 / (rank + 1.5)
             cands.append((entry["pv"][0], math.log(p), p))
 
-    if not cands:
-        return [], eval_data
+    preds = []
+    if cands:
+        total_p = sum(c[2] for c in cands)
+        logits = torch.tensor([[c[1] for c in cands]], dtype=torch.float32)
+        feats = torch.tensor(
+            [[
+                extract_move_features(board, m, p / total_p, self_elo, oppo_elo, clock_sec, 50.0, 0.0)
+                for m, _, p in cands
+            ]],
+            dtype=torch.float32,
+        )
+        with torch.no_grad():
+            probs = F.softmax(reranker(logits, feats), dim=-1)[0].tolist()
+        preds = sorted(zip([c[0] for c in cands], probs), key=lambda x: x[1], reverse=True)[:5]
 
-    total_p = sum(c[2] for c in cands)
-    logits = torch.tensor([[c[1] for c in cands]], dtype=torch.float32)
-    feats = torch.tensor(
-        [[
-            extract_move_features(board, m, p / total_p, self_elo, oppo_elo, clock_sec, 50.0, 0.0)
-            for m, _, p in cands
-        ]],
-        dtype=torch.float32,
-    )
+    # Use Stockfish score for eval bar when available, else Maia-3
+    primary_score = sf_info[0].get("score") if sf_info else (maia_info[0].get("score") if maia_info else None)
+    eval_data = score_to_eval_bar(primary_score)
 
-    with torch.no_grad():
-        probs = F.softmax(reranker(logits, feats), dim=-1)[0].tolist()
+    best_engine = None
+    best_practical_human = None
 
-    ranked = sorted(zip([c[0] for c in cands], probs), key=lambda x: x[1], reverse=True)
-    return ranked[:5], eval_data
+    if sf_info and "pv" in sf_info[0] and sf_info[0]["pv"]:
+        sf_best_move = sf_info[0]["pv"][0]
+        sf_best_score = sf_info[0]["score"]
+        sf_best_rel_cp = sf_best_score.relative.score(mate_score=10000)
+
+        best_engine = {
+            "move": sf_best_move,
+            "eval_str": format_pov_score(sf_best_score),
+        }
+
+        # Map Stockfish's multipv moves to their scores
+        sf_move_scores = {}
+        for entry in sf_info:
+            if "pv" in entry and entry["pv"] and "score" in entry:
+                sf_move_scores[entry["pv"][0]] = entry["score"]
+
+        # Evaluate each top human candidate to find the best practical move
+        evaluated_humans = []
+        for m, prob in preds:
+            sc = sf_move_scores.get(m)
+            if sc is None and sf_engine is not None:
+                with lock:
+                    res = sf_engine.analyse(board, chess.engine.Limit(depth=8), root_moves=[m])
+                    sc = res.get("score")
+            if sc is not None:
+                rel_cp = sc.relative.score(mate_score=10000)
+                cp_loss = max(0, sf_best_rel_cp - rel_cp)
+                evaluated_humans.append({
+                    "move": m,
+                    "prob": prob,
+                    "eval_str": format_pov_score(sc),
+                    "cp_loss": cp_loss,
+                })
+
+        if evaluated_humans:
+            # Prefer the most natural human move that stays within 35 cp of Stockfish
+            solid_moves = [h for h in evaluated_humans if h["cp_loss"] <= 35]
+            if solid_moves:
+                best_practical_human = max(solid_moves, key=lambda h: h["prob"])
+            else:
+                # Sharp position: pick the human candidate with the smallest eval drop
+                best_practical_human = min(evaluated_humans, key=lambda h: h["cp_loss"])
+    elif preds:
+        # Fallback if Stockfish isn't installed
+        best_practical_human = {
+            "move": preds[0][0],
+            "prob": preds[0][1],
+            "eval_str": eval_data[1],
+            "cp_loss": None,
+        }
+
+    return preds, eval_data, best_engine, best_practical_human
 
 
 def render_board_svg(board, preds, last_move=None, flipped=False):
@@ -309,6 +396,32 @@ def render_board_svg(board, preds, last_move=None, flipped=False):
     )
 
 
+def render_recommendation_cards(board, best_engine, best_practical_human):
+    c1, c2 = st.columns(2)
+    with c1:
+        if best_engine:
+            m = best_engine["move"]
+            st.metric(
+                label="🤖 Best Engine Move",
+                value=f"{board.san(m)}",
+                delta=f"Eval: {best_engine['eval_str']}",
+                delta_color="off",
+            )
+        else:
+            st.metric(label="🤖 Best Engine Move", value="N/A", delta="Add stockfish to packages.txt", delta_color="off")
+
+    with c2:
+        if best_practical_human:
+            m = best_practical_human["move"]
+            loss_txt = f" ({best_practical_human['cp_loss'] / 100:.2f} loss)" if best_practical_human["cp_loss"] is not None else ""
+            st.metric(
+                label="🏆 Best Human Move (Lead)",
+                value=f"{board.san(m)}",
+                delta=f"Eval: {best_practical_human['eval_str']} • {best_practical_human['prob'] * 100:.0f}% human{loss_txt}",
+                delta_color="off",
+            )
+
+
 # --- Sidebar Controls ---
 st.sidebar.title("♟️ Predictor Settings")
 mode = st.sidebar.radio(
@@ -322,7 +435,7 @@ oppo_elo = st.sidebar.number_input("Opponent Elo", min_value=100, max_value=3500
 clock_sec = st.sidebar.slider("Remaining Clock (seconds)", 5, 600, 180, 5)
 flipped = st.sidebar.checkbox("Flip Board (Black at bottom)", value=False)
 
-engine, lock, reranker = load_models()
+maia_engine, sf_engine, lock, reranker = load_models()
 
 
 # ==========================================
@@ -372,8 +485,8 @@ if mode == "📡 Live Game & PGN Tracker":
             for m in moves[:ply]:
                 board.push(m)
 
-            preds, (white_pct, eval_label) = predict_human_moves(
-                engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec)
+            preds, (white_pct, eval_label), best_engine, best_practical = analyze_position(
+                maia_engine, sf_engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec)
             )
             last_move = moves[ply - 1] if ply > 0 else None
 
@@ -390,6 +503,8 @@ if mode == "📡 Live Game & PGN Tracker":
                 if board.is_game_over():
                     st.warning(f"Game Over: {board.result()}")
                 else:
+                    render_recommendation_cards(board, best_engine, best_practical)
+                    st.divider()
                     turn = "White" if board.turn == chess.WHITE else "Black"
                     st.subheader(f"Top Human Predictions ({turn} to move)")
                     for rank, (m, prob) in enumerate(preds, 1):
@@ -452,8 +567,8 @@ else:
         st.session_state.analysis_moves = []
         st.rerun()
 
-    preds, (white_pct, eval_label) = predict_human_moves(
-        engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec)
+    preds, (white_pct, eval_label), best_engine, best_practical = analyze_position(
+        maia_engine, sf_engine, lock, reranker, board, int(self_elo), int(oppo_elo), float(clock_sec)
     )
     last_move = chess.Move.from_uci(st.session_state.analysis_moves[-1]) if st.session_state.analysis_moves else None
     svg_board = render_board_svg(board, preds, last_move, flipped)
@@ -482,6 +597,8 @@ else:
         if board.is_game_over():
             st.warning(f"Game Over: {board.result()}")
         else:
+            render_recommendation_cards(board, best_engine, best_practical)
+            st.divider()
             turn = "White" if board.turn == chess.WHITE else "Black"
             st.subheader(f"Next Human Move ({turn} to move)")
             st.caption("Click a piece on the board or click any predicted move:")
@@ -508,4 +625,4 @@ else:
                     st.session_state.analysis_moves = []
                     st.rerun()
                 except ValueError:
-                    st.error("Invalid FEN string.")
+                    st.error("Invalid FEN string.")s
